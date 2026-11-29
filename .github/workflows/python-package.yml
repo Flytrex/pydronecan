@@ -59,6 +59,8 @@ jobs:
         repository: Flytrex/public_regulated_data_types
         path: DSDL
         token: ${{ secrets.DSDL_REPO_TOKEN || github.token }}
+        # Later steps install and run package code and don't need Git access to this repo; don't leave the token in DSDL/.git/config
+        persist-credentials: false
 
     - name: Link DSDL Specifications
       run: |

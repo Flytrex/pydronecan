@@ -10,17 +10,28 @@ on:
 jobs:
   deploy:
 
-    runs-on: ubuntu-latest
+    # Pinned: actions/setup-python has no builds of the older Python versions for newer Ubuntu releases
+    runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Set up Python
-      uses: actions/setup-python@v2
+      uses: actions/setup-python@v5
       with:
         python-version: '3.9'
     - name: Download DSDL Specifications
+      # Same DSDL source as the test workflow: the package bundles this tree, and load_dsdl() also loads the
+      # 'flytrex' namespace, which upstream DroneCAN/DSDL lacks.
+      # If the repository is private, add a DSDL_REPO_TOKEN secret with read access to it.
+      uses: actions/checkout@v4
+      with:
+        repository: Flytrex/public_regulated_data_types
+        path: DSDL
+        token: ${{ secrets.DSDL_REPO_TOKEN || github.token }}
+        # Later steps build package code and don't need Git access to this repo; don't leave the token in DSDL/.git/config
+        persist-credentials: false
+    - name: Link DSDL Specifications
       run: |
-        git clone https://github.com/DroneCAN/DSDL.git
         ln -s $PWD/DSDL ../
     - name: Install dependencies
       run: |
