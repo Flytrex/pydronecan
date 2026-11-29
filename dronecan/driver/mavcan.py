@@ -15,6 +15,8 @@
 import os
 import sys
 import time
+import select
+import struct
 import threading
 import multiprocessing
 import multiprocessing.queues
@@ -87,19 +89,14 @@ class _MAVCANQueue(multiprocessing.queues.Queue):
             # it: with fork, processes started later (e.g. the IO process of another MAVCAN port) inherit a copy.
             # Instead read the pipe ourselves and discard everything up to a marker queued behind all other items;
             # once a marker arrives, every write before it has completed. A retry queues another marker, since an
-            # earlier one may have been read already; any marker left over is harmless.
-            marker_bytes = bytes(ForkingPickler.dumps(self._DRAIN_MARKER))
+            # earlier one may have been read already (or partly); any marker left over is harmless.
             with self._notempty:
                 self._buffer.clear()
                 self._buffer.append(self._DRAIN_MARKER)
                 self._notempty.notify()
             try:
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not self._reader.poll(remaining):
-                        return False
-                    if self._reader.recv_bytes() == marker_bytes:
-                        break
+                if not self._drain_to_marker(deadline):
+                    return False
             except (OSError, EOFError):
                 return False
             # Queues the close sentinel behind any remaining marker; the feeder then closes both pipe ends and exits.
@@ -108,6 +105,38 @@ class _MAVCANQueue(multiprocessing.queues.Queue):
         thread.join(max(deadline - time.monotonic(), 0.1))
         self._shutdown_done = not thread.is_alive()
         return self._shutdown_done
+
+    def _drain_to_marker(self, deadline):
+        """Read and discard pipe contents until a drain marker arrives. Returns False at the deadline."""
+        marker_bytes = bytes(ForkingPickler.dumps(self._DRAIN_MARKER))
+        if sys.platform == 'win32':
+            # Message-mode pipe: every read returns whole messages (a message the IO process read partly before
+            # dying comes back as one short message), so after poll() recv_bytes() returns at once.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self._reader.poll(remaining):
+                    return False
+                if self._reader.recv_bytes() == marker_bytes:
+                    return True
+
+        # Byte-stream pipe: if the IO process died in the middle of reading a message, the stream no longer starts
+        # at a length header, and recv_bytes() could take payload bytes as a huge length and block forever.
+        # Read raw bytes instead, each read bounded by the deadline, and look for the marker as framed on the
+        # pipe by Connection.send_bytes(): a 4-byte big-endian length, then the pickled marker.
+        framed = struct.pack('!i', len(marker_bytes)) + marker_bytes
+        fd = self._reader.fileno()
+        window = b''
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                return False
+            chunk = os.read(fd, 65536)      # Readable, so this returns what is there without blocking
+            if not chunk:
+                return False                # No writer left
+            window += chunk
+            if framed in window:
+                return True
+            window = window[-(len(framed) - 1):]    # Keep enough to match a marker split across reads
 
 
 class ControlMessage(object):
@@ -394,6 +423,7 @@ class MAVCAN(AbstractDriver):
         self.filter_list = None
         baudrate = kwargs.get('baudrate', MAVCAN_DEFAULT_BAUDRATE)
 
+        self._lifecycle_lock = threading.RLock()    # Serializes close()
         self._queue_lock = threading.Lock()     # Guards _queues_closed against queue use in other threads
         self._queues_closed = False             # Set once close() starts shutting the queues down
         self._queues_shutdown_complete = False
@@ -423,6 +453,13 @@ class MAVCAN(AbstractDriver):
     CLOSE_TIMEOUT_SEC = 2.0
 
     def close(self):
+        # One close() at a time: concurrent callers would race on QUIT and on killing the IO process, and would
+        # steal each other's reads while draining the queue pipes. A caller that waited finds the work done.
+        # Reentrant, in case close() is reached again from the same thread.
+        with self._lifecycle_lock:
+            self._close_locked()
+
+    def _close_locked(self):
         # Each step records its progress, so a close() interrupted by e.g. Ctrl+C can be retried and finishes the job.
         proc = self.proc
         if proc is not None:
@@ -454,6 +491,10 @@ class MAVCAN(AbstractDriver):
         with self._queue_lock:
             # Waits for a send or receive in progress; later ones see the flag and leave the queues alone
             self._queues_closed = True
+        if sys.is_finalizing():
+            # close() from __del__ at interpreter exit: feeder threads may no longer run, so draining would only wait
+            # out its timeout. Their joins are cancelled already, and the OS releases the pipes when the process exits.
+            return
         stopped = [q.shutdown() for q in (self.tx_queue, self.tx_priority_queue, self.exit_queue, self.rx_queue)]
         self._queues_shutdown_complete = all(stopped)
         if not self._queues_shutdown_complete:
