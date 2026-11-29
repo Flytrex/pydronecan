@@ -128,7 +128,7 @@ class _MAVCANQueue(multiprocessing.queues.Queue):
         window = b''
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            if remaining <= 0 or not self._reader.poll(remaining):
                 return False
             chunk = os.read(fd, 65536)      # Readable, so this returns what is there without blocking
             if not chunk:
