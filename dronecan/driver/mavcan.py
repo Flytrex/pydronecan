@@ -90,13 +90,12 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
     readonly = False
 
     def connect():
-        nonlocal conn, baudrate, readonly
+        nonlocal conn, readonly
         conn = mavutil.mavlink_connection(url, baud=baudrate, source_system=250,
                                           source_component=mavutil.mavlink.MAV_COMP_ID_MAVCAN,
                                           dialect='ardupilotmega')
         if conn is None:
             raise DriverError('unable to connect to %s' % url)
-        nonlocal signing_key
         if signing_key is not None:
             conn.setup_signing(signing_key, sign_outgoing=True)
 
@@ -120,7 +119,7 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
         '''re-enable CAN forwarding. Called at 1Hz'''
         if readonly:
             return
-        nonlocal last_enable, bus, target_system
+        nonlocal last_enable
         last_enable = time.time()
         conn.mav.command_long_send(
             target_system,

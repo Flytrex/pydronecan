@@ -34,8 +34,7 @@ lost_packets = 0
 def handle_RTCM(msg):
     global lost_packets
     global last_stats
-    global last_time
-    global deltas, counts
+    global counts
     data = msg.message.data.to_bytes()
     for b in data:
         if decoder.read(chr(b)):

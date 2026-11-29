@@ -101,8 +101,6 @@ def on_response(e):
 
 
 def request_update():
-    global update_started
-
     if not update_started:
         print('REQUESTING UPDATE')
         request = dronecan.uavcan.protocol.file.BeginFirmwareUpdate.Request(
