@@ -32,7 +32,11 @@ try:
     args = dict(
         version=__version__,
         package_data={
-            'dronecan': ['dronecan']
+            # Bundle the DSDL definitions. Empty when the dsdl_specs symlink could not be created
+            # (e.g. Windows without symlink rights); the warning below reports that.
+            'dronecan': [os.path.join(root[len('dronecan/'):], fname)
+                    for root, dirs, files in os.walk('dronecan/dsdl_specs', followlinks=True)
+                    for fname in files if fname.endswith('.uavcan')]
         },
         scripts = [ 'tools/dronecan_bridge.py' ]
     )

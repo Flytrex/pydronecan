@@ -15,7 +15,13 @@
 import os
 import sys
 import time
+import contextlib
+import signal
+import struct
+import threading
 import multiprocessing
+import multiprocessing.queues
+from multiprocessing.reduction import ForkingPickler
 from logging import getLogger
 from .common import DriverError, CANFrame, AbstractDriver
 from pymavlink import mavutil
@@ -41,6 +47,115 @@ MAVCAN_RECV_TIMEOUT_IDLE_SEC = 0.001
 MAVCAN_RECV_TIMEOUT_BUSY_SEC = 0.000
 MAVCAN_DEFAULT_BAUDRATE = 921600
 MAVCAN_HIGH_PRIORITY_MAX = 10
+MAVCAN_QUEUE_SHUTDOWN_TIMEOUT_SEC = 2.0
+
+
+class _MAVCANQueue(multiprocessing.queues.Queue):
+    """
+    multiprocessing.Queue that can release all its resources once the IO process is gone, even if
+    the IO process died while the pipe was full.
+    """
+
+    _DRAIN_MARKER = 'dronecan.driver.mavcan: queue drained'
+
+    def __init__(self, maxsize=0):
+        super(_MAVCANQueue, self).__init__(maxsize, ctx=multiprocessing.get_context())
+        self._reset_shutdown_state()
+
+    def __setstate__(self, state):  # The IO process's copy is built without __init__
+        super(_MAVCANQueue, self).__setstate__(state)
+        self._reset_shutdown_state()
+
+    def _reset_shutdown_state(self):
+        # Progress of shutdown(), tracked per step so an interrupted call can resume where it stopped
+        self._drained = False
+        self._sentinel_queued = False
+        self._shutdown_done = False
+
+    def shutdown(self, timeout=MAVCAN_QUEUE_SHUTDOWN_TIMEOUT_SEC):
+        """
+        Discard unsent items, stop the feeder thread and close both pipe ends.
+        Call only after the other process has exited. Returns False if the feeder thread could not be stopped.
+        Can be called again after an interruption (e.g. Ctrl+C) or a False result; it continues where it stopped.
+        """
+        if self._shutdown_done:
+            return True
+        self.cancel_join_thread()
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            # Nothing writes into the pipe (anymore)
+            self.close()
+            self._reader.close()
+            self._writer.close()
+            self._shutdown_done = True
+            return True
+
+        deadline = time.monotonic() + timeout
+        if not self._drained:
+            # The feeder may be blocked writing into a full pipe. Closing our read end can't be relied on to unblock
+            # it: with fork, processes started later (e.g. the IO process of another MAVCAN port) inherit a copy.
+            # Instead read the pipe ourselves and discard everything up to a marker queued behind all other items;
+            # once a marker arrives, every write before it has completed. A retry queues another marker, since an
+            # earlier one may have been read already (or partly); any marker left over is harmless.
+            with self._notempty:
+                self._buffer.clear()
+                self._buffer.append(self._DRAIN_MARKER)
+                self._notempty.notify()
+            try:
+                if not self._drain_to_marker(deadline):
+                    return False
+            except (OSError, EOFError):
+                return False
+            self._drained = True
+
+        if not self._sentinel_queued:
+            # Queue the close sentinel ourselves rather than through close(): close() sets _closed and drops its
+            # finalizer before it appends the sentinel, so an interruption in between would lose the sentinel for
+            # good. Queued behind any remaining marker; the feeder then closes both pipe ends and exits.
+            # The flag is set only after the append, so a retry may queue a second sentinel, which is harmless:
+            # the feeder exits at the first one. From here on the buffer must not be cleared.
+            self._closed = True     # put() now raises
+            with self._notempty:
+                self._buffer.append(multiprocessing.queues._sentinel)
+                self._notempty.notify()
+            self._sentinel_queued = True
+            self.close()            # Only drops the at-exit finalizer, which would queue yet another sentinel
+
+        thread.join(max(deadline - time.monotonic(), 0.1))
+        self._shutdown_done = not thread.is_alive()
+        return self._shutdown_done
+
+    def _drain_to_marker(self, deadline):
+        """Read and discard pipe contents until a drain marker arrives. Returns False at the deadline."""
+        marker_bytes = bytes(ForkingPickler.dumps(self._DRAIN_MARKER))
+        if sys.platform == 'win32':
+            # Message-mode pipe: every read returns whole messages (a message the IO process read partly before
+            # dying comes back as one short message), so after poll() recv_bytes() returns at once.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self._reader.poll(remaining):
+                    return False
+                if self._reader.recv_bytes() == marker_bytes:
+                    return True
+
+        # Byte-stream pipe: if the IO process died in the middle of reading a message, the stream no longer starts
+        # at a length header, and recv_bytes() could take payload bytes as a huge length and block forever.
+        # Read raw bytes instead, each read bounded by the deadline, and look for the marker as framed on the
+        # pipe by Connection.send_bytes(): a 4-byte big-endian length, then the pickled marker.
+        framed = struct.pack('!i', len(marker_bytes)) + marker_bytes
+        fd = self._reader.fileno()
+        window = b''
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._reader.poll(remaining):
+                return False
+            chunk = os.read(fd, 65536)      # Readable, so this returns what is there without blocking
+            if not chunk:
+                return False                # No writer left
+            window += chunk
+            if framed in window:
+                return True
+            window = window[-(len(framed) - 1):]    # Keep enough to match a marker split across reads
 
 
 class ControlMessage(object):
@@ -49,7 +164,26 @@ class ControlMessage(object):
         self.data = data
 
 def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, rx_queue, exit_queue, parent_pid):
+    if os.name == 'posix':
+        # This process is stopped with terminate() (SIGTERM): by close(), and at interpreter exit by multiprocessing's
+        # own exit handler, which then joins it without a timeout, before MAVCAN.__del__ can run. The child inherits
+        # the parent's SIGTERM disposition and signal mask (and with fork its Python handlers); if the application
+        # ignores, blocks or handles SIGTERM without exiting, this process would survive and the exit would hang.
+        # Restore the default action (terminate) first thing, to keep the window in which SIGTERM is lost tiny.
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if hasattr(signal, 'pthread_sigmask'):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
+        except (ValueError, OSError):
+            logger.debug('Could not reset SIGTERM handling in MAVCAN IO process', exc_info=True)
+
     os.environ['MAVLINK20'] = '1'
+
+    # By default a process that has put items on a multiprocessing queue does not exit until its
+    # feeder thread has written them all into the pipe. Once the parent stops reading (it is
+    # closing), a busy bus fills the pipe and this process could never exit, hanging the parent's
+    # join() in MAVCAN.close(). Received frames nobody will read can be dropped instead.
+    rx_queue.cancel_join_thread()
 
     if os.name == 'nt':
         try:
@@ -84,13 +218,12 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
     readonly = False
 
     def connect():
-        nonlocal conn, baudrate, readonly
+        nonlocal conn, readonly
         conn = mavutil.mavlink_connection(url, baud=baudrate, source_system=250,
                                           source_component=mavutil.mavlink.MAV_COMP_ID_MAVCAN,
                                           dialect='ardupilotmega')
         if conn is None:
             raise DriverError('unable to connect to %s' % url)
-        nonlocal signing_key
         if signing_key is not None:
             conn.setup_signing(signing_key, sign_outgoing=True)
 
@@ -114,7 +247,7 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
         '''re-enable CAN forwarding. Called at 1Hz'''
         if readonly:
             return
-        nonlocal last_enable, bus, target_system
+        nonlocal last_enable
         last_enable = time.time()
         conn.mav.command_long_send(
             target_system,
@@ -322,10 +455,23 @@ class MAVCAN(AbstractDriver):
         self.filter_list = None
         baudrate = kwargs.get('baudrate', MAVCAN_DEFAULT_BAUDRATE)
 
-        self.rx_queue = multiprocessing.Queue(maxsize=RX_QUEUE_SIZE)
-        self.tx_queue = multiprocessing.Queue(maxsize=TX_QUEUE_SIZE)
-        self.tx_priority_queue = multiprocessing.Queue(maxsize=TX_PRIORITY_QUEUE_SIZE)
-        self.exit_queue = multiprocessing.Queue(maxsize=1)
+        self._lifecycle_lock = threading.RLock()    # Serializes close()
+        # Guards _queues_closed against queue use in other threads. Reentrant, so close() from a signal handler can
+        # check whether it interrupted a queue operation on its own thread (see close()) instead of deadlocking.
+        self._queue_lock = threading.RLock()
+        self._queue_ops_active = 0              # Queue operations holding _queue_lock (all on one thread)
+        self._close_deferred = False            # close() was called during a queue operation; it runs when that ends
+        self._queues_closed = False             # Set once close() starts shutting the queues down
+        self._queues_shutdown_complete = False
+        self.rx_queue = _MAVCANQueue(maxsize=RX_QUEUE_SIZE)
+        self.tx_queue = _MAVCANQueue(maxsize=TX_QUEUE_SIZE)
+        self.tx_priority_queue = _MAVCANQueue(maxsize=TX_PRIORITY_QUEUE_SIZE)
+        self.exit_queue = _MAVCANQueue(maxsize=1)
+        # At interpreter exit multiprocessing joins the feeder thread of every queue we have written to, after it
+        # has stopped the (daemon) IO process. With a full pipe that join never returns, so the app could hang on
+        # exit if close() wasn't called. Unsent frames are worthless then; let the exit discard them.
+        for q in (self.tx_queue, self.tx_priority_queue, self.exit_queue):
+            q.cancel_join_thread()
         self.firmware_update_mode = False
 
         self.proc = multiprocessing.Process(target=io_process, name='mavcan_io_process',
@@ -340,10 +486,71 @@ class MAVCAN(AbstractDriver):
         if pass_phrase:
             self.set_signing_passphrase(pass_phrase)
 
+    CLOSE_TIMEOUT_SEC = 2.0
+
     def close(self):
-        if self.proc is not None:
-            self.exit_queue.put_nowait("QUIT")
-            self.proc.join()
+        # Called from a signal handler that interrupted receive() or _put() on this thread: that operation holds
+        # _queue_lock and can't release it until the handler returns, so waiting for it here would deadlock, as
+        # would waiting for _lifecycle_lock held by a close() in another thread that waits for _queue_lock.
+        # Instead stop further queue use now and leave the close to the operation, which runs it as it unwinds;
+        # it never blocks, so that happens as soon as the handler returns (or raises, e.g. SystemExit).
+        # A non-blocking acquire of the reentrant lock succeeds here if it is free or already held by this thread;
+        # an operation in progress then can only be one this thread interrupted.
+        if self._queue_lock.acquire(False):
+            try:
+                if self._queue_ops_active:
+                    self._queues_closed = True
+                    self._close_deferred = True
+                    return
+            finally:
+                self._queue_lock.release()
+        # One close() at a time: concurrent callers would race on QUIT and on killing the IO process, and would
+        # steal each other's reads while draining the queue pipes. A caller that waited finds the work done.
+        # Reentrant, in case close() is reached again from the same thread.
+        with self._lifecycle_lock:
+            self._close_deferred = False
+            self._close_locked()
+
+    def _close_locked(self):
+        # Each step records its progress, so a close() interrupted by e.g. Ctrl+C can be retried and finishes the job.
+        proc = self.proc
+        if proc is not None:
+            # Ask a running IO process to quit. Not during interpreter shutdown (close() called from __del__):
+            # the first put starts the queue's feeder thread, and starting a thread then blocks forever.
+            if proc.is_alive() and not sys.is_finalizing():
+                try:
+                    self.exit_queue.put_nowait("QUIT")
+                except queue.Full:
+                    pass
+            proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                logger.warning('MAVCAN IO process did not exit within %.1f s; terminating it', self.CLOSE_TIMEOUT_SEC)
+                proc.terminate()
+                proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                # SIGTERM can be ignored or handled without exiting; an unjoined child would hang interpreter shutdown.
+                logger.warning('MAVCAN IO process survived terminate(); killing it')
+                proc.kill()
+                proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                return      # Keep the queues open; a later close() tries again
+            self.proc = None
+
+        # The IO process is gone: discard unsent frames and release the feeder threads and pipe handles,
+        # so repeated open/close cycles don't leak them. Queues already shut down return at once.
+        if self._queues_shutdown_complete:
+            return
+        with self._queue_lock:
+            # Waits for a send or receive in progress; later ones see the flag and leave the queues alone
+            self._queues_closed = True
+        if sys.is_finalizing():
+            # close() from __del__ at interpreter exit: feeder threads may no longer run, so draining would only wait
+            # out its timeout. Their joins are cancelled already, and the OS releases the pipes when the process exits.
+            return
+        stopped = [q.shutdown() for q in (self.tx_queue, self.tx_priority_queue, self.exit_queue, self.rx_queue)]
+        self._queues_shutdown_complete = all(stopped)
+        if not self._queues_shutdown_complete:
+            logger.warning('MAVCAN: could not stop all queue feeder threads; their pipes stay open')
 
     def __del__(self):
         self.close()
@@ -354,9 +561,31 @@ class MAVCAN(AbstractDriver):
             return None
         return (frame.id >> 24) & 0x1F
 
+    @contextlib.contextmanager
+    def _queue_access(self):
+        """
+        Hold _queue_lock for one non-blocking queue operation, so close() can't shut the queues down in the middle
+        of it. Yields False once the queues are closed; then they must not be used.
+        """
+        try:
+            with self._queue_lock:
+                self._queue_ops_active += 1
+                try:
+                    yield not self._queues_closed
+                finally:
+                    self._queue_ops_active -= 1
+        finally:
+            if self._close_deferred:
+                self.close()    # Requested while the operation ran (from a signal handler); defers again if nested
+
+    def _put(self, q, item):
+        with self._queue_access() as is_open:
+            if is_open:     # Closed: nothing would send it
+                q.put_nowait(item)
+
     def _put_control_message(self, message):
         # Control messages should be applied ASAP to keep runtime mode transitions responsive.
-        self.tx_priority_queue.put_nowait(message)
+        self._put(self.tx_priority_queue, message)
 
     def _is_high_priority_frame(self, frame):
         if not self.firmware_update_mode:
@@ -367,24 +596,35 @@ class MAVCAN(AbstractDriver):
     def receive(self, timeout=None):
         tstart = time.time()
         while True:
-            try:
-                frame = self.rx_queue.get(block=0)
-            except queue.Empty:
-                frame = None
+            frame = None
+            with self._queue_access() as is_open:
+                if is_open:
+                    try:
+                        frame = self.rx_queue.get(block=0)
+                    except queue.Empty:
+                        pass
+            closed = not is_open
             if frame is not None:
                 self._rx_hook(frame)
                 return frame
+            if closed:
+                # No frames will arrive. Wait out the timeout so polling callers don't busy-loop.
+                if timeout:
+                    time.sleep(max(tstart + timeout - time.time(), 0))
+                return None
             if timeout is not None:
                 timeout = max(timeout, 0.001)
                 if time.time() >= tstart + timeout:
                     return
 
     def send_frame(self, frame):
-        self._tx_hook(frame)
+        if self._queues_closed:
+            return      # Closed: nothing would send it
+        self._tx_hook(frame)        # May itself call close(); _put() checks again
         if self._is_high_priority_frame(frame):
-            self.tx_priority_queue.put_nowait(frame)
+            self._put(self.tx_priority_queue, frame)
         else:
-            self.tx_queue.put_nowait(frame)
+            self._put(self.tx_queue, frame)
 
     def detect_mavlink_baud(device_name, baudrate):
         '''return the baudrate of a MAVLink device, or None if none is detected'''

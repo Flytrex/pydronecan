@@ -12,14 +12,15 @@ on:
 jobs:
   build:
 
-    runs-on: ubuntu-latest
+    # Pinned: actions/setup-python has no builds of the older Python versions for newer Ubuntu releases
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.7', 3.8, 3.9, '3.10', '3.11', '3.12']
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
 
     - name: Set up Python 3.7 from deadsnakes
       if: matrix.python-version == '3.7'
@@ -34,7 +35,7 @@ jobs:
 
     - name: Set up Python ${{ matrix.python-version }}
       if: matrix.python-version != '3.7'
-      uses: actions/setup-python@v2
+      uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -51,8 +52,18 @@ jobs:
         flake8 . --count --exit-zero --statistics
 
     - name: Download DSDL Specifications
+      # Flytrex's DSDL fork: load_dsdl() also loads the 'flytrex' namespace, which upstream DroneCAN/DSDL lacks.
+      # If the repository is private, add a DSDL_REPO_TOKEN secret with read access to it.
+      uses: actions/checkout@v4
+      with:
+        repository: Flytrex/public_regulated_data_types
+        path: DSDL
+        token: ${{ secrets.DSDL_REPO_TOKEN || github.token }}
+        # Later steps install and run package code and don't need Git access to this repo; don't leave the token in DSDL/.git/config
+        persist-credentials: false
+
+    - name: Link DSDL Specifications
       run: |
-        git clone https://github.com/DroneCAN/DSDL.git
         ln -s $PWD/DSDL ../
 
     - name: Install pydronecan

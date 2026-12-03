@@ -140,8 +140,6 @@ def load_dsdl(*paths, **args):
     dictionary, which maps datatype (ID, kind)s to their respective type
     classes.
     """
-    global DATATYPES, TYPENAMES
-
     paths = list(paths)
 
     # Try to prepend the built-in DSDL files

@@ -25,7 +25,6 @@ connection = None
 
 def handle_Targetted(msg):
     '''handle Targetted message'''
-    global last_mode, is_armed, connection
     if args.debug:
         # display the message on the console in human readable format
         print(dronecan.to_yaml(msg))
