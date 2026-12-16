@@ -33,6 +33,10 @@ PARAM_FETCH_PIPELINE_DEPTH = 5
 PARAM_FETCH_MAX_RETRIES = 5
 PARAM_FETCH_RETRY_DELAY = 0.1
 
+# After an abort, how long run() waits at most for requests still in flight. Each is answered or
+# times out within the node's service timeout (1 s); no new ones are sent after an abort.
+IN_FLIGHT_WAIT_SEC = 3.0
+
 # Node.request() gives each GetSet request to the target the next transfer ID (mod 32) and keys
 # the pending request by it, so a request sent 32 sends after one still waiting for its answer
 # would replace it. A request is sent only while fewer than this many were sent since the oldest
@@ -86,12 +90,14 @@ class ParamFetcher:
             print(f"  [{t:7.3f}s] {msg}")
 
     def _send_param_request(self, index, retry_count, generation):
-        if generation != self._fetch_generation:
+        '''Queue a request and send what the window allows. Returns False if the fetch is (now) aborted.'''
+        if generation != self._fetch_generation or not self._fetch_in_progress:
             return False  # fetch aborted/restarted
         self._pending[index] = retry_count
         self._send_queue.append((index, retry_count, generation))
         self._drain_send_queue()
-        return True
+        # A send error while draining aborts the fetch (and bumps the generation)
+        return generation == self._fetch_generation
 
     def _window_full(self):
         return bool(self._in_flight) and \
@@ -152,10 +158,17 @@ class ParamFetcher:
         self._fetch_generation += 1
         self._send_queue.clear()
 
-    def _on_fetch_response(self, index, generation, send_number, e):
-        # This request's transfer ID is free again (answered or timed out): let queued ones go.
+    def _release_window_slot(self, send_number):
+        '''This request's transfer ID is free again (answered or timed out): let queued ones go.'''
         self._in_flight.pop(send_number, None)
         self._drain_send_queue()
+
+    def _on_fetch_response(self, index, generation, send_number, e):
+        # Node removes an answered request's entry (keyed by transfer ID) only after this callback
+        # returns. Freeing the slot here could let a request sent from this callback take the same
+        # transfer ID, and Node would then remove that request's entry instead. Free it on the next
+        # spin, after Node's cleanup; until then the window keeps that transfer ID reserved.
+        self._node.defer(0, partial(self._release_window_slot, send_number))
         if generation != self._fetch_generation:
             return  # stale response from a prior fetch
 
@@ -228,8 +241,11 @@ class ParamFetcher:
             self._abort_fetch()
         # Wait for the answers/timeouts of requests still in flight (only after an abort), so the
         # next fetch from this node doesn't reuse their transfer IDs.
-        while self._in_flight:
+        in_flight_deadline = time.monotonic() + IN_FLIGHT_WAIT_SEC
+        while self._in_flight and time.monotonic() < in_flight_deadline:
             self._node.spin(0.05)
+        if self._in_flight:
+            self._log(f"{len(self._in_flight)} request(s) still in flight after {IN_FLIGHT_WAIT_SEC} s")
         # A send error or exhausted retries also end the fetch (via _abort_fetch()); it succeeded only
         # if the end marker arrived and every param before it was collected.
         return self._end_index is not None and len(self._params) == self._end_index
