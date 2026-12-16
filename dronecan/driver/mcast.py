@@ -87,6 +87,12 @@ def io_process(url, tx_queue, rx_queue, exit_queue, parent_pid):
     # child is torn down when the parent exits
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
+    # By default a process that has put items on a multiprocessing queue does not exit until its
+    # feeder thread has written them all into the pipe. Once the parent stops reading (it is
+    # closing), a busy bus fills the pipe and this process could never exit, hanging the parent's
+    # join() in mcast.close(). Received frames nobody will read can be dropped instead.
+    rx_queue.cancel_join_thread()
+
     def should_exit():
         '''return True when the parent has asked us to quit or has died'''
         if not exit_queue.empty() and exit_queue.get() == "QUIT":
@@ -209,6 +215,11 @@ class mcast(AbstractDriver):
         self.rx_queue = multiprocessing.Queue(maxsize=RX_QUEUE_SIZE)
         self.tx_queue = multiprocessing.Queue(maxsize=TX_QUEUE_SIZE)
         self.exit_queue = multiprocessing.Queue(maxsize=1)
+        # At interpreter exit multiprocessing joins the feeder thread of every queue we have written to.
+        # If the IO process is gone and the pipe is full that join never returns; unsent frames are
+        # worthless then, so let the exit discard them.
+        self.tx_queue.cancel_join_thread()
+        self.exit_queue.cancel_join_thread()
 
         self.proc = multiprocessing.Process(target=io_process, name='mcast_io_process',
                                             args=(url, self.tx_queue, self.rx_queue,
@@ -216,10 +227,27 @@ class mcast(AbstractDriver):
         self.proc.daemon = True
         self.proc.start()
 
+    CLOSE_TIMEOUT_SEC = 2.0
+
     def close(self):
-        if self.proc is not None and self.proc.is_alive():
-            self.exit_queue.put_nowait("QUIT")
-            self.proc.join()
+        proc = self.proc
+        if proc is None:
+            return
+        # Not during interpreter shutdown (close() called from __del__): the first put starts the
+        # queue's feeder thread, and starting a thread then blocks forever.
+        if proc.is_alive() and not sys.is_finalizing():
+            try:
+                self.exit_queue.put_nowait("QUIT")
+            except queue.Full:
+                pass
+        proc.join(self.CLOSE_TIMEOUT_SEC)
+        if proc.is_alive():
+            logger.warning('mcast IO process did not exit within %.1f s; terminating it', self.CLOSE_TIMEOUT_SEC)
+            proc.terminate()
+            proc.join(self.CLOSE_TIMEOUT_SEC)
+        if proc.is_alive():
+            return      # a later close() tries again
+        self.proc = None
 
     def __del__(self):
         self.close()

@@ -18,6 +18,7 @@ Usage:
     dronecan_paramfetch.py --bus slcan:/dev/ttyACM0 --target 115 --verbose
 """
 import argparse
+import collections
 import sys
 import time
 from functools import partial
@@ -31,6 +32,12 @@ REQUEST_PRIORITY = 30
 PARAM_FETCH_PIPELINE_DEPTH = 5
 PARAM_FETCH_MAX_RETRIES = 5
 PARAM_FETCH_RETRY_DELAY = 0.1
+
+# Node.request() gives each GetSet request to the target the next transfer ID (mod 32) and keys
+# the pending request by it, so a request sent 32 sends after one still waiting for its answer
+# would replace it. A request is sent only while fewer than this many were sent since the oldest
+# one still waiting; same value as GETSET_TRANSFER_ID_WINDOW in gui_tool's param_getset.py.
+GETSET_TRANSFER_ID_WINDOW = 28
 
 
 class ParamFetcher:
@@ -52,6 +59,12 @@ class ParamFetcher:
         self._pending = {}       # index -> retry_count
         self._received = {}      # index -> response (waiting to flush in order)
         self._params = []        # ordered list of fetched responses
+
+        # transfer-ID window. Survives across run() calls: requests of an aborted run may still
+        # be waiting for their answer or timeout.
+        self._send_count = 0               # requests sent so far (each takes one transfer ID)
+        self._in_flight = {}               # send number -> index, requests waiting for an answer
+        self._send_queue = collections.deque()   # (index, retry_count, generation) waiting for the window
 
         # diagnostic state
         self._send_times = {}        # index -> last send wall time
@@ -76,21 +89,39 @@ class ParamFetcher:
         if generation != self._fetch_generation:
             return False  # fetch aborted/restarted
         self._pending[index] = retry_count
-        self._send_times[index] = time.monotonic()
-        if index not in self._first_send_times:
-            self._first_send_times[index] = self._send_times[index]
-        try:
-            self._node.request(dronecan.uavcan.protocol.param.GetSet.Request(index=index),
-                               self._target_node_id,
-                               partial(self._on_fetch_response, index, generation),
-                               priority=REQUEST_PRIORITY)
+        self._send_queue.append((index, retry_count, generation))
+        self._drain_send_queue()
+        return True
+
+    def _window_full(self):
+        return bool(self._in_flight) and \
+            self._send_count - min(self._in_flight) >= GETSET_TRANSFER_ID_WINDOW
+
+    def _drain_send_queue(self):
+        '''Send queued requests while their transfer ID can't collide with one still in flight.'''
+        while self._send_queue and not self._window_full():
+            index, retry_count, generation = self._send_queue.popleft()
+            if generation != self._fetch_generation:
+                continue  # fetch aborted/restarted while queued
+            self._send_times[index] = time.monotonic()
+            if index not in self._first_send_times:
+                self._first_send_times[index] = self._send_times[index]
+            send_number = self._send_count
+            try:
+                self._node.request(dronecan.uavcan.protocol.param.GetSet.Request(index=index),
+                                   self._target_node_id,
+                                   partial(self._on_fetch_response, index, generation, send_number),
+                                   priority=REQUEST_PRIORITY)
+            except Exception as ex:
+                self._log(f"send error idx={index}: {ex!r}")
+                self._pending.pop(index, None)
+                self._abort_fetch()
+                return
+            self._send_count += 1
+            self._in_flight[send_number] = index
             self._log(f"send idx={index} retry={retry_count}")
-            return True
-        except Exception as ex:
-            self._log(f"send error idx={index}: {ex!r}")
-            self._pending.pop(index, None)
-            self._abort_fetch()
-            return False
+        if self._send_queue and self._verbose:
+            self._log(f"window full: {len(self._send_queue)} request(s) queued")
 
     def _send_next_param_request(self):
         if self._end_index is not None and self._next_index_to_send >= self._end_index:
@@ -119,8 +150,12 @@ class ParamFetcher:
             return
         self._fetch_in_progress = False
         self._fetch_generation += 1
+        self._send_queue.clear()
 
-    def _on_fetch_response(self, index, generation, e):
+    def _on_fetch_response(self, index, generation, send_number, e):
+        # This request's transfer ID is free again (answered or timed out): let queued ones go.
+        self._in_flight.pop(send_number, None)
+        self._drain_send_queue()
         if generation != self._fetch_generation:
             return  # stale response from a prior fetch
 
@@ -191,8 +226,13 @@ class ParamFetcher:
         if self._fetch_in_progress:
             self._log("ABORTING: overall timeout reached")
             self._abort_fetch()
-            return False
-        return True
+        # Wait for the answers/timeouts of requests still in flight (only after an abort), so the
+        # next fetch from this node doesn't reuse their transfer IDs.
+        while self._in_flight:
+            self._node.spin(0.05)
+        # A send error or exhausted retries also end the fetch (via _abort_fetch()); it succeeded only
+        # if the end marker arrived and every param before it was collected.
+        return self._end_index is not None and len(self._params) == self._end_index
 
     # ------------------------------------------------------------------
     # Diagnostics
@@ -229,10 +269,14 @@ class ParamFetcher:
             tag = getattr(resp.value, '_union_field', '?')
             if tag == 'integer_value':
                 val = f"int={resp.value.integer_value}"
+            elif tag == 'real_value':
+                val = f"real={resp.value.real_value:.7g}"   # float32: ~7 significant digits
             elif tag == 'boolean_value':
                 val = f"bool={bool(resp.value.boolean_value)}"
             elif tag == 'string_value':
                 val = f"str(len={len(resp.value.string_value)})"
+            elif tag == 'empty':
+                val = "empty"
             else:
                 val = f"?{tag}"
             print(f"  {idx:3d}  {name:<26s}  {val}")
