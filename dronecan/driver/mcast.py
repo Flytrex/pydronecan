@@ -86,6 +86,19 @@ def parent_process_alive(parent_pid):
 
 
 def io_process(url, tx_queue, rx_queue, exit_queue, parent_pid):
+    if os.name == 'posix':
+        # This process is stopped with terminate() (SIGTERM): by close(), and at interpreter exit by multiprocessing's
+        # own exit handler, which then joins it without a timeout, before mcast.__del__ can run. The child inherits
+        # the parent's SIGTERM disposition and signal mask (and with fork its Python handlers); if the application
+        # ignores, blocks or handles SIGTERM without exiting, this process would survive and the exit would hang.
+        # Restore the default action (terminate) first thing, to keep the window in which SIGTERM is lost tiny.
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if hasattr(signal, 'pthread_sigmask'):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
+        except (ValueError, OSError):
+            logger.debug('Could not reset SIGTERM handling in mcast IO process', exc_info=True)
+
     # leave Ctrl-C (SIGINT) handling to the parent process; this daemon
     # child is torn down when the parent exits
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -271,6 +284,11 @@ class mcast(AbstractDriver):
             if proc.is_alive():
                 logger.warning('mcast IO process did not exit within %.1f s; terminating it', self.CLOSE_TIMEOUT_SEC)
                 proc.terminate()
+                proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                # SIGTERM can be ignored or handled without exiting; an unjoined child would hang interpreter shutdown.
+                logger.warning('mcast IO process survived terminate(); killing it')
+                proc.kill()
                 proc.join(self.CLOSE_TIMEOUT_SEC)
             if proc.is_alive():
                 return      # Keep the queues open; a later close() tries again
