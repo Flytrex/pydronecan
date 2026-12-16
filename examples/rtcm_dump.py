@@ -36,8 +36,7 @@ def main():
     def handle_RTCM(msg):
         nonlocal lost_packets
         nonlocal last_stats
-        nonlocal last_time
-        nonlocal deltas, counts
+        nonlocal counts
         data = msg.message.data.to_bytes()
         for b in data:
             if decoder.read(chr(b)):
