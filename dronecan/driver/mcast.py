@@ -34,6 +34,9 @@ MCAST_MAX_PKT_LEN = 74 # 64 byte data + 10 byte header
 import os
 import sys
 import time
+import contextlib
+import signal
+import threading
 import multiprocessing
 import socket
 import struct
@@ -42,6 +45,7 @@ import select
 import dronecan.dsdl.common as common
 from logging import getLogger
 from .common import DriverError, CANFrame, AbstractDriver
+from .mpqueue import ShutdownQueue
 
 try:
     import queue
@@ -65,7 +69,52 @@ try:
 except Exception:
     pass
 
-def io_process(url, tx_queue, rx_queue):
+def parent_process_alive(parent_pid):
+    '''check if the process that spawned us is still alive.
+
+    We can't compare os.getppid() to parent_pid: under the 'forkserver'
+    start method (the default on Linux from Python 3.14) the IO process is
+    forked from the fork-server, so getppid() returns the fork-server's pid,
+    not the parent's. Check the recorded parent pid directly instead.'''
+    if RUNNING_ON_WINDOWS:
+        return True             # os.kill(pid, 0) is unreliable on Windows
+    try:
+        os.kill(parent_pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def io_process(url, tx_queue, rx_queue, exit_queue, parent_pid):
+    if os.name == 'posix':
+        # This process is stopped with terminate() (SIGTERM): by close(), and at interpreter exit by multiprocessing's
+        # own exit handler, which then joins it without a timeout, before mcast.__del__ can run. The child inherits
+        # the parent's SIGTERM disposition and signal mask (and with fork its Python handlers); if the application
+        # ignores, blocks or handles SIGTERM without exiting, this process would survive and the exit would hang.
+        # Restore the default action (terminate) first thing, to keep the window in which SIGTERM is lost tiny.
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if hasattr(signal, 'pthread_sigmask'):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
+        except (ValueError, OSError):
+            logger.debug('Could not reset SIGTERM handling in mcast IO process', exc_info=True)
+
+    # leave Ctrl-C (SIGINT) handling to the parent process; this daemon
+    # child is torn down when the parent exits
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    # By default a process that has put items on a multiprocessing queue does not exit until its
+    # feeder thread has written them all into the pipe. Once the parent stops reading (it is
+    # closing), a busy bus fills the pipe and this process could never exit, hanging the parent's
+    # join() in mcast.close(). Received frames nobody will read can be dropped instead.
+    rx_queue.cancel_join_thread()
+
+    def should_exit():
+        '''return True when the parent has asked us to quit or has died'''
+        if not exit_queue.empty() and exit_queue.get() == "QUIT":
+            return True
+        return not parent_process_alive(parent_pid)
+
     port = None
     port_out = None
     myport = None
@@ -104,6 +153,12 @@ def io_process(url, tx_queue, rx_queue):
 
 
     while True:
+        if should_exit():
+            if port is not None:
+                port.close()
+            if port_out is not None:
+                port_out.close()
+            return
         if need_connect:
             time.sleep(0.1)
             need_connect = False
@@ -173,35 +228,135 @@ class mcast(AbstractDriver):
     def __init__(self, url, **kwargs):
         super(mcast, self).__init__()
 
-        self.rx_queue = multiprocessing.Queue(maxsize=RX_QUEUE_SIZE)
-        self.tx_queue = multiprocessing.Queue(maxsize=TX_QUEUE_SIZE)
+        self._queue_lock = threading.RLock()       # Held for each queue operation, so close() can't shut a queue mid-use
+        self._lifecycle_lock = threading.RLock()   # One close() at a time
+        self._queue_ops_active = 0                 # Queue operations in progress (only ever on one thread at a time)
+        self._close_deferred = False               # close() was called during a queue operation; it runs when that ends
+        self._queues_closed = False                # Set once close() starts shutting the queues down
+        self._queues_shutdown_complete = False
+        self.rx_queue = ShutdownQueue(maxsize=RX_QUEUE_SIZE)
+        self.tx_queue = ShutdownQueue(maxsize=TX_QUEUE_SIZE)
+        self.exit_queue = ShutdownQueue(maxsize=1)
+        # At interpreter exit multiprocessing joins the feeder thread of every queue we have written to.
+        # If the IO process is gone and the pipe is full that join never returns; unsent frames are
+        # worthless then, so let the exit discard them.
+        self.tx_queue.cancel_join_thread()
+        self.exit_queue.cancel_join_thread()
 
         self.proc = multiprocessing.Process(target=io_process, name='mcast_io_process',
-                                            args=(url, self.tx_queue, self.rx_queue))
+                                            args=(url, self.tx_queue, self.rx_queue,
+                                                  self.exit_queue, os.getpid()))
         self.proc.daemon = True
         self.proc.start()
 
+    CLOSE_TIMEOUT_SEC = 2.0
+
     def close(self):
-        pass
+        # Called from a signal handler that interrupted receive() or send_frame() on this thread: that operation
+        # holds _queue_lock until the handler returns, so shutting the queues down here would pull them out from
+        # under it. Stop further queue use now and leave the close to the operation, which runs it as it unwinds.
+        # A non-blocking acquire of the reentrant lock succeeds if it is free or held by this thread; an operation
+        # in progress then can only be one this thread interrupted.
+        if self._queue_lock.acquire(False):
+            try:
+                if self._queue_ops_active:
+                    self._queues_closed = True
+                    self._close_deferred = True
+                    return
+            finally:
+                self._queue_lock.release()
+        with self._lifecycle_lock:
+            self._close_deferred = False
+            self._close_locked()
+
+    def _close_locked(self):
+        # Each step records its progress, so a close() that was interrupted or timed out can be retried.
+        proc = self.proc
+        if proc is not None:
+            # Not during interpreter shutdown (close() called from __del__): the first put starts the
+            # queue's feeder thread, and starting a thread then blocks forever.
+            if proc.is_alive() and not sys.is_finalizing():
+                try:
+                    self.exit_queue.put_nowait("QUIT")
+                except queue.Full:
+                    pass
+            proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                logger.warning('mcast IO process did not exit within %.1f s; terminating it', self.CLOSE_TIMEOUT_SEC)
+                proc.terminate()
+                proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                # SIGTERM can be ignored or handled without exiting; an unjoined child would hang interpreter shutdown.
+                logger.warning('mcast IO process survived terminate(); killing it')
+                proc.kill()
+                proc.join(self.CLOSE_TIMEOUT_SEC)
+            if proc.is_alive():
+                return      # Keep the queues open; a later close() tries again
+            self.proc = None
+
+        # The IO process is gone: discard unsent frames and stop the feeder threads, which may be blocked
+        # writing into a full pipe, and close the pipes, so repeated open/close cycles don't leak them.
+        if self._queues_shutdown_complete:
+            return
+        with self._queue_lock:
+            # Waits for a send or receive in progress; later ones see the flag and leave the queues alone
+            self._queues_closed = True
+        if sys.is_finalizing():
+            # close() from __del__ at interpreter exit: feeder threads may no longer run, so draining would only
+            # wait out its timeout. The OS releases the pipes when the process exits.
+            return
+        stopped = [q.shutdown() for q in (self.tx_queue, self.exit_queue, self.rx_queue)]
+        self._queues_shutdown_complete = all(stopped)
+        if not self._queues_shutdown_complete:
+            logger.warning('mcast: could not stop all queue feeder threads; their pipes stay open')
 
     def __del__(self):
         self.close()
 
+    @contextlib.contextmanager
+    def _queue_access(self):
+        """
+        Hold _queue_lock for one non-blocking queue operation, so close() can't shut the queues down in the middle
+        of it. Yields False once the queues are closed; then they must not be used.
+        """
+        try:
+            with self._queue_lock:
+                self._queue_ops_active += 1
+                try:
+                    yield not self._queues_closed
+                finally:
+                    self._queue_ops_active -= 1
+        finally:
+            if self._close_deferred:
+                self.close()    # Requested while the operation ran (from a signal handler)
+
     def receive(self, timeout=None):
         tstart = time.time()
         while True:
-            try:
-                frame = self.rx_queue.get(block=0)
-            except queue.Empty:
-                frame = None
+            frame = None
+            with self._queue_access() as is_open:
+                if is_open:
+                    try:
+                        frame = self.rx_queue.get(block=0)
+                    except queue.Empty:
+                        pass
             if frame is not None:
                 self._rx_hook(frame)
                 return frame
+            if not is_open:
+                # No frames will arrive. Wait out the timeout so polling callers don't busy-loop.
+                if timeout:
+                    time.sleep(max(tstart + timeout - time.time(), 0))
+                return None
             if timeout is not None:
                 timeout = max(timeout, 0.001)
                 if time.time() >= tstart + timeout:
                     return
 
     def send_frame(self, frame):
-        self._tx_hook(frame)
-        self.tx_queue.put_nowait(frame)
+        if self._queues_closed:
+            return      # Closed: nothing would send it
+        self._tx_hook(frame)        # May itself call close(); checked again below
+        with self._queue_access() as is_open:
+            if is_open:
+                self.tx_queue.put_nowait(frame)
