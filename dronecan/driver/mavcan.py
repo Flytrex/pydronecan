@@ -47,6 +47,9 @@ MAVCAN_RECV_TIMEOUT_IDLE_SEC = 0.001
 MAVCAN_RECV_TIMEOUT_BUSY_SEC = 0.000
 MAVCAN_DEFAULT_BAUDRATE = 921600
 MAVCAN_HIGH_PRIORITY_MAX = 10
+# During a firmware update frames are handed to the autopilot one at a time: frames that wait in its
+# CAN send queue too long are discarded, which loses the tail of a response sent as one burst
+MAVCAN_FIRMWARE_UPDATE_FRAME_GAP_SEC = 0.001
 
 
 def parent_process_alive(parent_pid):
@@ -86,6 +89,13 @@ def tx_wait_fd(tx_queue):
         return None
 
 def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, rx_queue, exit_queue, parent_pid):
+    if sys.platform == 'win32':
+        # The default ~16 ms Windows timer tick stretches the short receive waits of this loop
+        try:
+            import ctypes
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
     if os.name == 'posix':
         # This process is stopped with terminate() (SIGTERM): by close(), and at interpreter exit by multiprocessing's
         # own exit handler, which then joins it without a timeout, before MAVCAN.__del__ can run. The child inherits
@@ -139,6 +149,15 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
     filter_list = None
     signing_key = None
     firmware_update_mode = False
+    next_frame_at = 0.0
+
+    def pace_frame():
+        nonlocal next_frame_at
+        if not firmware_update_mode:
+            return
+        while time.perf_counter() < next_frame_at:
+            pass
+        next_frame_at = time.perf_counter() + MAVCAN_FIRMWARE_UPDATE_FRAME_GAP_SEC
     last_loss_print_t = time.time()
     exit_proc = False
     readonly = False
@@ -278,6 +297,7 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
             mlen = len(message)
             if mlen < frame.MAX_DATA_LENGTH:
                 message += bytearray([0]*(frame.MAX_DATA_LENGTH-mlen))
+            pace_frame()
             try:
                 send_started_at = time.monotonic()
                 if frame.canfd:
@@ -322,6 +342,7 @@ def io_process(url, bus, target_system, baudrate, tx_queue, tx_priority_queue, r
             mlen = len(message)
             if mlen < frame.MAX_DATA_LENGTH:
                 message += bytearray([0]*(frame.MAX_DATA_LENGTH-mlen))
+            pace_frame()
             try:
                 send_started_at = time.monotonic()
                 if frame.canfd:
