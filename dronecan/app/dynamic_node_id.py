@@ -10,6 +10,7 @@
 from __future__ import division, absolute_import, print_function, unicode_literals
 import time
 import sqlite3
+import threading
 from logging import getLogger
 import dronecan
 from dronecan import UAVCANException
@@ -28,8 +29,17 @@ class CentralizedServer(object):
     DATABASE_STORAGE_MEMORY = ':memory:'
 
     class AllocationTable(object):
+        """
+        The allocation table is used from several threads: the thread that creates the server, the one that spins the
+        node (allocation messages) and the one that reports node monitor events (e.g. a GUI that spins the node in a
+        worker thread and reads the table on its own thread). So the connection is not bound to the thread that opened
+        it, and every method holds a lock for its whole use of the connection, so one connection is never used by two
+        threads at once.
+        """
+
         def __init__(self, path):
-            self.db = sqlite3.connect(path)  # @UndefinedVariable
+            self._lock = threading.RLock()
+            self.db = sqlite3.connect(path, check_same_thread=False)  # @UndefinedVariable
 
             self._modify('''CREATE TABLE IF NOT EXISTS `allocation` (
             `node_id`   INTEGER NOT NULL UNIQUE,
@@ -38,12 +48,14 @@ class CentralizedServer(object):
             PRIMARY KEY(node_id));''')
 
         def _modify(self, what, *args):
-            c = self.db.cursor()
-            c.execute(what, args)   # Tuple!
-            self.db.commit()
+            with self._lock:
+                c = self.db.cursor()
+                c.execute(what, args)   # Tuple!
+                self.db.commit()
 
         def close(self):
-            self.db.close()
+            with self._lock:
+                self.db.close()
 
         def set(self, unique_id, node_id):
             if unique_id is not None and unique_id == bytes([0] * len(unique_id)):
@@ -60,42 +72,47 @@ class CentralizedServer(object):
             @return  The node ID of the removed entry, or None if the table is empty.
             """
 
-            c = self.db.cursor()
-            c.execute('SELECT node_id FROM allocation ORDER BY ts ASC LIMIT 1')
-            res = c.fetchone()
-            if res:
-                oldest_node_id = res[0]
-                c.execute('DELETE FROM allocation WHERE node_id = ?', (oldest_node_id,))
-                self.db.commit()
-                return oldest_node_id
+            with self._lock:
+                c = self.db.cursor()
+                c.execute('SELECT node_id FROM allocation ORDER BY ts ASC LIMIT 1')
+                res = c.fetchone()
+                if res:
+                    oldest_node_id = res[0]
+                    c.execute('DELETE FROM allocation WHERE node_id = ?', (oldest_node_id,))
+                    self.db.commit()
+                    return oldest_node_id
 
             return None
 
         def get_node_id(self, unique_id):
             assert isinstance(unique_id, bytes)
-            c = self.db.cursor()
-            c.execute('''select node_id from allocation where unique_id = ? order by ts desc limit 1''',
-                      (unique_id,))
-            res = c.fetchone()
+            with self._lock:
+                c = self.db.cursor()
+                c.execute('''select node_id from allocation where unique_id = ? order by ts desc limit 1''',
+                          (unique_id,))
+                res = c.fetchone()
             return res[0] if res else None
 
         def get_unique_id(self, node_id):
             assert isinstance(node_id, int)
-            c = self.db.cursor()
-            c.execute('''select unique_id from allocation where node_id = ?''', (node_id,))
-            res = c.fetchone()
+            with self._lock:
+                c = self.db.cursor()
+                c.execute('''select unique_id from allocation where node_id = ?''', (node_id,))
+                res = c.fetchone()
             return res[0] if res else None
 
         def is_known_node_id(self, node_id):
             assert isinstance(node_id, int)
-            c = self.db.cursor()
-            c.execute('''select count(*) from allocation where node_id = ?''', (node_id,))
-            return c.fetchone()[0] > 0
+            with self._lock:
+                c = self.db.cursor()
+                c.execute('''select count(*) from allocation where node_id = ?''', (node_id,))
+                return c.fetchone()[0] > 0
 
         def get_entries(self):
-            c = self.db.cursor()
-            c.execute('''select unique_id, node_id from allocation order by ts desc''')
-            return list(c.fetchall())
+            with self._lock:
+                c = self.db.cursor()
+                c.execute('''select unique_id, node_id from allocation order by ts desc''')
+                return list(c.fetchall())
 
     def __init__(self, node, node_monitor, database_storage=None, dynamic_node_id_range=None, new_found_node_callback=None, node_disconnected_callback=None):
         """
